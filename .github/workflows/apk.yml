@@ -37,7 +37,7 @@ jobs:
           npx cap init "$APP_NAME" "$APP_ID" --web-dir=www
           npx cap add android
 
-      - name: Escribir plugin de burbuja
+      - name: Escribir plugin de la pildora
         run: |
           PKG_DIR="android/app/src/main/java/$(echo $APP_ID | tr . /)"
           mkdir -p "$PKG_DIR"
@@ -78,10 +78,17 @@ jobs:
               }
 
               @PluginMethod
+              public void isShowing(PluginCall call) {
+                  JSObject r = new JSObject();
+                  r.put("showing", BubbleService.running);
+                  call.resolve(r);
+              }
+
+              @PluginMethod
               public void show(PluginCall call) {
                   if (!Settings.canDrawOverlays(getContext())) { call.reject("sin_permiso"); return; }
                   Intent i = new Intent(getContext(), BubbleService.class);
-                  i.putExtra("text", call.getString("text", "inCruz"));
+                  i.putExtra("text", call.getString("text", "Entrar"));
                   if (Build.VERSION.SDK_INT >= 26) getContext().startForegroundService(i);
                   else getContext().startService(i);
                   call.resolve();
@@ -98,27 +105,35 @@ jobs:
           cat > "$PKG_DIR/BubbleService.java" <<'EOF_JAVA'
           package __APPID__;
 
+          import android.animation.ValueAnimator;
           import android.app.Notification;
           import android.app.NotificationChannel;
           import android.app.NotificationManager;
+          import android.app.PendingIntent;
           import android.app.Service;
           import android.content.Context;
           import android.content.Intent;
           import android.content.pm.ServiceInfo;
           import android.graphics.Color;
           import android.graphics.PixelFormat;
+          import android.graphics.Typeface;
           import android.graphics.drawable.GradientDrawable;
           import android.os.Build;
           import android.os.IBinder;
+          import android.util.TypedValue;
           import android.view.Gravity;
           import android.view.MotionEvent;
           import android.view.View;
           import android.view.WindowManager;
+          import android.widget.ImageView;
+          import android.widget.LinearLayout;
           import android.widget.TextView;
 
           public class BubbleService extends Service {
+              public static volatile boolean running = false;
+
               private WindowManager wm;
-              private TextView bubble;
+              private LinearLayout pill;
               private WindowManager.LayoutParams lp;
 
               @Override public IBinder onBind(Intent intent) { return null; }
@@ -126,82 +141,141 @@ jobs:
               @Override
               public int onStartCommand(Intent intent, int flags, int startId) {
                   startAsForeground();
-                  if (bubble == null) createBubble(intent != null ? intent.getStringExtra("text") : "inCruz");
+                  if (pill == null) {
+                      String label = intent != null ? intent.getStringExtra("text") : null;
+                      createPill(label == null || label.isEmpty() ? "Entrar" : label);
+                  }
+                  running = true;
                   return START_NOT_STICKY;
+              }
+
+              @Override
+              public void onTaskRemoved(Intent rootIntent) {   // si cierran la app desde recientes, se quita la pildora
+                  stopSelf();
+                  super.onTaskRemoved(rootIntent);
+              }
+
+              private Intent launchIntent() {
+                  Intent i = getPackageManager().getLaunchIntentForPackage(getPackageName());
+                  if (i != null) i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
+                  return i;
               }
 
               private void startAsForeground() {
                   String ch = "bubble";
                   NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
                   if (Build.VERSION.SDK_INT >= 26) {
-                      nm.createNotificationChannel(new NotificationChannel(ch, "Acceso rápido", NotificationManager.IMPORTANCE_MIN));
+                      nm.createNotificationChannel(new NotificationChannel(ch, "Acceso rapido", NotificationManager.IMPORTANCE_MIN));
                   }
                   Notification.Builder b = Build.VERSION.SDK_INT >= 26 ? new Notification.Builder(this, ch) : new Notification.Builder(this);
-                  Notification n = b.setContentTitle("inCruz").setContentText("Toca para volver")
-                          .setSmallIcon(getApplicationInfo().icon).build();
-                  if (Build.VERSION.SDK_INT >= 29)
-                      startForeground(7, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
+                  b.setContentTitle("Estas en linea").setContentText("Toca para volver a la app")
+                          .setSmallIcon(getApplicationInfo().icon).setOngoing(true);
+                  Intent li = launchIntent();
+                  if (li != null) {
+                      int fl = PendingIntent.FLAG_UPDATE_CURRENT | (Build.VERSION.SDK_INT >= 23 ? PendingIntent.FLAG_IMMUTABLE : 0);
+                      b.setContentIntent(PendingIntent.getActivity(this, 0, li, fl));
+                  }
+                  Notification n = b.build();
+                  if (Build.VERSION.SDK_INT >= 29) startForeground(7, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
                   else startForeground(7, n);
               }
 
-              private int dp(int v) { return (int) (v * getResources().getDisplayMetrics().density); }
+              private int dp(int v) { return (int) (v * getResources().getDisplayMetrics().density + 0.5f); }
 
-              private void createBubble(String text) {
+              private void createPill(String label) {
                   wm = (WindowManager) getSystemService(WINDOW_SERVICE);
-                  bubble = new TextView(this);
-                  bubble.setText("●  " + text);
-                  bubble.setTextColor(Color.WHITE);
-                  bubble.setTextSize(14);
-                  bubble.setPadding(dp(18), dp(10), dp(18), dp(10));
-                  GradientDrawable bg = new GradientDrawable();
-                  bg.setColor(Color.argb(150, 11, 11, 15));      // píldora semitransparente
-                  bg.setStroke(dp(1), Color.argb(120, 180, 255, 42));
-                  bg.setCornerRadius(dp(30));
-                  bubble.setBackground(bg);
 
-                  int type = Build.VERSION.SDK_INT >= 26
-                          ? WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
-                          : WindowManager.LayoutParams.TYPE_PHONE;
+                  pill = new LinearLayout(this);
+                  pill.setOrientation(LinearLayout.HORIZONTAL);
+                  pill.setGravity(Gravity.CENTER_VERTICAL);
+                  pill.setPadding(dp(6), dp(6), dp(20), dp(6));
+
+                  GradientDrawable bg = new GradientDrawable();
+                  bg.setColor(Color.argb(205, 11, 11, 15));            // fondo oscuro semitransparente
+                  bg.setStroke(dp(1), Color.argb(140, 180, 255, 42));  // borde lima fino
+                  bg.setCornerRadius(dp(40));
+                  pill.setBackground(bg);
+
+                  ImageView icon = new ImageView(this);
+                  int id = getResources().getIdentifier("ic_pill", "drawable", getPackageName());
+                  if (id != 0) icon.setImageResource(id);
+                  pill.addView(icon, new LinearLayout.LayoutParams(dp(38), dp(38)));
+
+                  TextView tv = new TextView(this);
+                  tv.setText(label);
+                  tv.setTextColor(Color.WHITE);
+                  tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
+                  tv.setTypeface(Typeface.DEFAULT_BOLD);
+                  tv.setPadding(dp(10), 0, 0, 0);
+                  pill.addView(tv, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+                  int type = Build.VERSION.SDK_INT >= 26 ? WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY : WindowManager.LayoutParams.TYPE_PHONE;
                   lp = new WindowManager.LayoutParams(
                           WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
                           type, WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT);
                   lp.gravity = Gravity.TOP | Gravity.START;
-                  lp.x = dp(16); lp.y = dp(180);
+                  lp.x = dp(8);
+                  lp.y = getResources().getDisplayMetrics().heightPixels / 3;
 
-                  bubble.setOnTouchListener(new View.OnTouchListener() {
+                  pill.setOnTouchListener(new View.OnTouchListener() {
                       int sx, sy; float tx, ty; boolean moved;
                       @Override public boolean onTouch(View v, MotionEvent e) {
                           switch (e.getAction()) {
                               case MotionEvent.ACTION_DOWN:
-                                  sx = lp.x; sy = lp.y; tx = e.getRawX(); ty = e.getRawY(); moved = false; return true;
-                              case MotionEvent.ACTION_MOVE:
-                                  float dx = e.getRawX() - tx, dy = e.getRawY() - ty;
-                                  if (Math.abs(dx) > dp(6) || Math.abs(dy) > dp(6)) moved = true;
-                                  if (moved) { lp.x = sx + (int) dx; lp.y = sy + (int) dy; wm.updateViewLayout(bubble, lp); }
+                                  sx = lp.x; sy = lp.y; tx = e.getRawX(); ty = e.getRawY(); moved = false;
                                   return true;
+                              case MotionEvent.ACTION_MOVE: {
+                                  float dx = e.getRawX() - tx, dy = e.getRawY() - ty;
+                                  if (Math.abs(dx) > dp(8) || Math.abs(dy) > dp(8)) moved = true;
+                                  if (moved) { lp.x = sx + (int) dx; lp.y = sy + (int) dy; update(); }
+                                  return true;
+                              }
                               case MotionEvent.ACTION_UP:
-                                  if (!moved) openApp();
+                                  if (!moved) openApp(); else snapToEdge();
+                                  return true;
+                              case MotionEvent.ACTION_CANCEL:
+                                  snapToEdge();
                                   return true;
                           }
                           return false;
                       }
                   });
-                  wm.addView(bubble, lp);
+
+                  pill.setAlpha(0f);
+                  wm.addView(pill, lp);
+                  pill.animate().alpha(1f).setDuration(200).start();
+              }
+
+              private void update() {
+                  if (pill != null && pill.isAttachedToWindow()) {
+                      try { wm.updateViewLayout(pill, lp); } catch (Exception ignored) {}
+                  }
+              }
+
+              private void snapToEdge() {
+                  if (pill == null) return;
+                  int w = getResources().getDisplayMetrics().widthPixels;
+                  int h = getResources().getDisplayMetrics().heightPixels;
+                  int pw = pill.getWidth();
+                  int target = (lp.x + pw / 2 < w / 2) ? dp(8) : Math.max(dp(8), w - pw - dp(8));
+                  lp.y = Math.max(dp(40), Math.min(h - dp(160), lp.y));
+                  ValueAnimator va = ValueAnimator.ofInt(lp.x, target);
+                  va.setDuration(180);
+                  va.addUpdateListener(a -> { lp.x = (int) a.getAnimatedValue(); update(); });
+                  va.start();
               }
 
               private void openApp() {
-                  Intent i = getPackageManager().getLaunchIntentForPackage(getPackageName());
-                  if (i != null) {
-                      i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
-                      startActivity(i);
-                  }
+                  Intent i = launchIntent();
+                  if (i != null) startActivity(i);
                   stopSelf();
               }
 
               @Override
               public void onDestroy() {
-                  if (bubble != null && wm != null) { try { wm.removeView(bubble); } catch (Exception ignored) {} }
-                  bubble = null;
+                  running = false;
+                  if (pill != null && wm != null) { try { wm.removeView(pill); } catch (Exception ignored) {} }
+                  pill = null;
                   super.onDestroy();
               }
           }
@@ -224,42 +298,115 @@ jobs:
 
           sed -i "s/__APPID__/$APP_ID/g" "$PKG_DIR"/*.java
 
+          # icono de la app que se ve dentro de la pildora
+          mkdir -p android/app/src/main/res/drawable-nodpi
+          base64 -d > android/app/src/main/res/drawable-nodpi/ic_pill.png <<'EOF_B64'
+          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
+          RK5CYII=
+          EOF_B64
+
           cat > www/burbuja.js <<'EOF_JS'
           (function () {
-            const Bubble = () => window.Capacitor && Capacitor.Plugins && Capacitor.Plugins.Bubble;
-            const App = () => window.Capacitor && Capacitor.Plugins && Capacitor.Plugins.App;
-            if (!Bubble() || !App()) return;              // en navegador no hace nada
+            const cap = window.Capacitor;
+            const Bubble = () => cap && cap.Plugins && cap.Plugins.Bubble;
+            const App = () => cap && cap.Plugins && cap.Plugins.App;
+            if (!Bubble() || !App()) return;                  // en navegador no hace nada
 
-            async function mostrar() {
-              try {
-                const { granted } = await Bubble().hasPermission();
-                if (granted) await Bubble().show({ text: 'inCruz' });
-              } catch (e) {}
-            }
-            const ocultar = () => Bubble().hide().catch(() => {});
+            let enSegundoPlano = false, ocupado = false, pidiendo = false;
 
-            // Segundo plano -> muestra la píldora; primer plano -> la quita
-            App().addListener('appStateChange', ({ isActive }) => isActive ? ocultar() : mostrar());
-
-            // Pide el permiso una vez (llámalo desde un botón o al iniciar sesión)
-            window.pedirPermisoBurbuja = async function () {
-              const { granted } = await Bubble().hasPermission();
-              if (!granted) await Bubble().requestPermission();
+            // La pildora es SOLO para el conductor y SOLO si esta conectado
+            const conductorConectado = () => {
+              try { return role === 'c' && online === true; } catch (e) { return false; }
             };
-            // Pide el permiso de burbuja automaticamente la primera vez
-            setTimeout(() => {
-              if (!localStorage.getItem('burbujaPedida')) {
-                localStorage.setItem('burbujaPedida', '1');
-                window.pedirPermisoBurbuja();
-              }
-            }, 6000);
+
+            async function tienePermiso() {
+              try { return (await Bubble().hasPermission()).granted; } catch (e) { return false; }
+            }
+
+            async function sync() {
+              if (ocupado) return; ocupado = true;
+              try {
+                const quiere = enSegundoPlano && conductorConectado();
+                const visible = (await Bubble().isShowing()).showing;
+                if (quiere && !visible) { if (await tienePermiso()) await Bubble().show({ text: 'Entrar' }); }
+                else if (!quiere && visible) { await Bubble().hide(); }
+              } catch (e) {} finally { ocupado = false; }
+            }
+
+            // Pide el permiso "Mostrar sobre otras apps" la primera vez que el conductor se conecta
+            async function pedirPermiso() {
+              if (pidiendo || !conductorConectado() || enSegundoPlano) return;
+              let ya = false; try { ya = localStorage.getItem('burbujaPedida') === '1'; } catch (e) {}
+              if (ya || await tienePermiso()) return;
+              pidiendo = true;
+              try { localStorage.setItem('burbujaPedida', '1'); } catch (e) {}
+              try { toast('Activa "Mostrar sobre otras apps" para tener el boton Entrar'); } catch (e) {}
+              setTimeout(() => { Bubble().requestPermission().catch(() => {}); pidiendo = false; }, 1800);
+            }
+
+            App().addListener('appStateChange', s => { enSegundoPlano = !s.isActive; sync(); });
+            setInterval(() => { sync(); pedirPermiso(); }, 1000);
           })();
           EOF_JS
 
       - name: Permisos, servicio e index
         run: |
           python3 - <<'EOF_PY'
-          import re, os
           p = 'android/app/src/main/AndroidManifest.xml'
           m = open(p, encoding='utf-8').read()
           perms = [
@@ -272,7 +419,7 @@ jobs:
           m = m.replace('<application', add + '    <application', 1)
           svc = '''
               <service android:name=".BubbleService" android:exported="false" android:foregroundServiceType="specialUse">
-                  <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="Burbuja flotante para volver rapido a la app" />
+                  <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="Boton flotante para volver rapido a la app" />
               </service>
           '''
           m = m.replace('</application>', svc + '    </application>', 1)
