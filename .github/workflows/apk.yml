@@ -1,0 +1,306 @@
+name: Compilar APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+
+permissions:
+  contents: write
+
+env:
+  # >>> CAMBIA ESTO si quieres otro nombre de paquete (solo minusculas y puntos)
+  APP_ID: com.incruz.app
+  APP_NAME: inCruz
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Crear proyecto Capacitor
+        run: |
+          mkdir -p www
+          cp index.html www/index.html
+          npm init -y
+          npm install --legacy-peer-deps @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6 @capacitor/app@6 @capacitor-community/background-geolocation
+          npx cap init "$APP_NAME" "$APP_ID" --web-dir=www
+          npx cap add android
+
+      - name: Escribir plugin de burbuja
+        run: |
+          PKG_DIR="android/app/src/main/java/$(echo $APP_ID | tr . /)"
+          mkdir -p "$PKG_DIR"
+
+          cat > "$PKG_DIR/BubblePlugin.java" <<'EOF_JAVA'
+          package __APPID__;
+
+          import android.content.Intent;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.provider.Settings;
+
+          import com.getcapacitor.JSObject;
+          import com.getcapacitor.Plugin;
+          import com.getcapacitor.PluginCall;
+          import com.getcapacitor.PluginMethod;
+          import com.getcapacitor.annotation.CapacitorPlugin;
+
+          @CapacitorPlugin(name = "Bubble")
+          public class BubblePlugin extends Plugin {
+
+              @PluginMethod
+              public void hasPermission(PluginCall call) {
+                  JSObject r = new JSObject();
+                  r.put("granted", Settings.canDrawOverlays(getContext()));
+                  call.resolve(r);
+              }
+
+              @PluginMethod
+              public void requestPermission(PluginCall call) {
+                  if (!Settings.canDrawOverlays(getContext())) {
+                      Intent i = new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                              Uri.parse("package:" + getContext().getPackageName()));
+                      i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                      getContext().startActivity(i);
+                  }
+                  call.resolve();
+              }
+
+              @PluginMethod
+              public void show(PluginCall call) {
+                  if (!Settings.canDrawOverlays(getContext())) { call.reject("sin_permiso"); return; }
+                  Intent i = new Intent(getContext(), BubbleService.class);
+                  i.putExtra("text", call.getString("text", "inCruz"));
+                  if (Build.VERSION.SDK_INT >= 26) getContext().startForegroundService(i);
+                  else getContext().startService(i);
+                  call.resolve();
+              }
+
+              @PluginMethod
+              public void hide(PluginCall call) {
+                  getContext().stopService(new Intent(getContext(), BubbleService.class));
+                  call.resolve();
+              }
+          }
+          EOF_JAVA
+
+          cat > "$PKG_DIR/BubbleService.java" <<'EOF_JAVA'
+          package __APPID__;
+
+          import android.app.Notification;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
+          import android.app.Service;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.pm.ServiceInfo;
+          import android.graphics.Color;
+          import android.graphics.PixelFormat;
+          import android.graphics.drawable.GradientDrawable;
+          import android.os.Build;
+          import android.os.IBinder;
+          import android.view.Gravity;
+          import android.view.MotionEvent;
+          import android.view.View;
+          import android.view.WindowManager;
+          import android.widget.TextView;
+
+          public class BubbleService extends Service {
+              private WindowManager wm;
+              private TextView bubble;
+              private WindowManager.LayoutParams lp;
+
+              @Override public IBinder onBind(Intent intent) { return null; }
+
+              @Override
+              public int onStartCommand(Intent intent, int flags, int startId) {
+                  startAsForeground();
+                  if (bubble == null) createBubble(intent != null ? intent.getStringExtra("text") : "inCruz");
+                  return START_NOT_STICKY;
+              }
+
+              private void startAsForeground() {
+                  String ch = "bubble";
+                  NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+                  if (Build.VERSION.SDK_INT >= 26) {
+                      nm.createNotificationChannel(new NotificationChannel(ch, "Acceso rápido", NotificationManager.IMPORTANCE_MIN));
+                  }
+                  Notification.Builder b = Build.VERSION.SDK_INT >= 26 ? new Notification.Builder(this, ch) : new Notification.Builder(this);
+                  Notification n = b.setContentTitle("inCruz").setContentText("Toca para volver")
+                          .setSmallIcon(getApplicationInfo().icon).build();
+                  if (Build.VERSION.SDK_INT >= 29)
+                      startForeground(7, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
+                  else startForeground(7, n);
+              }
+
+              private int dp(int v) { return (int) (v * getResources().getDisplayMetrics().density); }
+
+              private void createBubble(String text) {
+                  wm = (WindowManager) getSystemService(WINDOW_SERVICE);
+                  bubble = new TextView(this);
+                  bubble.setText("●  " + text);
+                  bubble.setTextColor(Color.WHITE);
+                  bubble.setTextSize(14);
+                  bubble.setPadding(dp(18), dp(10), dp(18), dp(10));
+                  GradientDrawable bg = new GradientDrawable();
+                  bg.setColor(Color.argb(150, 11, 11, 15));      // píldora semitransparente
+                  bg.setStroke(dp(1), Color.argb(120, 180, 255, 42));
+                  bg.setCornerRadius(dp(30));
+                  bubble.setBackground(bg);
+
+                  int type = Build.VERSION.SDK_INT >= 26
+                          ? WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                          : WindowManager.LayoutParams.TYPE_PHONE;
+                  lp = new WindowManager.LayoutParams(
+                          WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
+                          type, WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT);
+                  lp.gravity = Gravity.TOP | Gravity.START;
+                  lp.x = dp(16); lp.y = dp(180);
+
+                  bubble.setOnTouchListener(new View.OnTouchListener() {
+                      int sx, sy; float tx, ty; boolean moved;
+                      @Override public boolean onTouch(View v, MotionEvent e) {
+                          switch (e.getAction()) {
+                              case MotionEvent.ACTION_DOWN:
+                                  sx = lp.x; sy = lp.y; tx = e.getRawX(); ty = e.getRawY(); moved = false; return true;
+                              case MotionEvent.ACTION_MOVE:
+                                  float dx = e.getRawX() - tx, dy = e.getRawY() - ty;
+                                  if (Math.abs(dx) > dp(6) || Math.abs(dy) > dp(6)) moved = true;
+                                  if (moved) { lp.x = sx + (int) dx; lp.y = sy + (int) dy; wm.updateViewLayout(bubble, lp); }
+                                  return true;
+                              case MotionEvent.ACTION_UP:
+                                  if (!moved) openApp();
+                                  return true;
+                          }
+                          return false;
+                      }
+                  });
+                  wm.addView(bubble, lp);
+              }
+
+              private void openApp() {
+                  Intent i = getPackageManager().getLaunchIntentForPackage(getPackageName());
+                  if (i != null) {
+                      i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
+                      startActivity(i);
+                  }
+                  stopSelf();
+              }
+
+              @Override
+              public void onDestroy() {
+                  if (bubble != null && wm != null) { try { wm.removeView(bubble); } catch (Exception ignored) {} }
+                  bubble = null;
+                  super.onDestroy();
+              }
+          }
+          EOF_JAVA
+
+          cat > "$PKG_DIR/MainActivity.java" <<'EOF_JAVA'
+          package __APPID__;
+
+          import android.os.Bundle;
+          import com.getcapacitor.BridgeActivity;
+
+          public class MainActivity extends BridgeActivity {
+              @Override
+              public void onCreate(Bundle savedInstanceState) {
+                  registerPlugin(BubblePlugin.class);
+                  super.onCreate(savedInstanceState);
+              }
+          }
+          EOF_JAVA
+
+          sed -i "s/__APPID__/$APP_ID/g" "$PKG_DIR"/*.java
+
+          cat > www/burbuja.js <<'EOF_JS'
+          (function () {
+            const Bubble = () => window.Capacitor && Capacitor.Plugins && Capacitor.Plugins.Bubble;
+            const App = () => window.Capacitor && Capacitor.Plugins && Capacitor.Plugins.App;
+            if (!Bubble() || !App()) return;              // en navegador no hace nada
+
+            async function mostrar() {
+              try {
+                const { granted } = await Bubble().hasPermission();
+                if (granted) await Bubble().show({ text: 'inCruz' });
+              } catch (e) {}
+            }
+            const ocultar = () => Bubble().hide().catch(() => {});
+
+            // Segundo plano -> muestra la píldora; primer plano -> la quita
+            App().addListener('appStateChange', ({ isActive }) => isActive ? ocultar() : mostrar());
+
+            // Pide el permiso una vez (llámalo desde un botón o al iniciar sesión)
+            window.pedirPermisoBurbuja = async function () {
+              const { granted } = await Bubble().hasPermission();
+              if (!granted) await Bubble().requestPermission();
+            };
+            // Pide el permiso de burbuja automaticamente la primera vez
+            setTimeout(() => {
+              if (!localStorage.getItem('burbujaPedida')) {
+                localStorage.setItem('burbujaPedida', '1');
+                window.pedirPermisoBurbuja();
+              }
+            }, 6000);
+          })();
+          EOF_JS
+
+      - name: Permisos, servicio e index
+        run: |
+          python3 - <<'EOF_PY'
+          import re, os
+          p = 'android/app/src/main/AndroidManifest.xml'
+          m = open(p, encoding='utf-8').read()
+          perms = [
+            'INTERNET', 'VIBRATE', 'WAKE_LOCK',
+            'ACCESS_FINE_LOCATION', 'ACCESS_COARSE_LOCATION', 'ACCESS_BACKGROUND_LOCATION',
+            'FOREGROUND_SERVICE', 'FOREGROUND_SERVICE_LOCATION', 'FOREGROUND_SERVICE_SPECIAL_USE',
+            'POST_NOTIFICATIONS', 'SYSTEM_ALERT_WINDOW',
+          ]
+          add = ''.join('    <uses-permission android:name="android.permission.%s" />\n' % x for x in perms if ('android.permission.%s"' % x) not in m)
+          m = m.replace('<application', add + '    <application', 1)
+          svc = '''
+              <service android:name=".BubbleService" android:exported="false" android:foregroundServiceType="specialUse">
+                  <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="Burbuja flotante para volver rapido a la app" />
+              </service>
+          '''
+          m = m.replace('</application>', svc + '    </application>', 1)
+          open(p, 'w', encoding='utf-8').write(m)
+
+          h = open('www/index.html', encoding='utf-8').read()
+          if 'burbuja.js' not in h:
+              h = h.replace('</body>', '<script src="burbuja.js"></script></body>', 1)
+          open('www/index.html', 'w', encoding='utf-8').write(h)
+          EOF_PY
+          npx cap sync android
+
+      - name: Compilar APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: inCruz-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Publicar APK en Releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cp android/app/build/outputs/apk/debug/app-debug.apk inCruz.apk
+          gh release delete apk-latest --cleanup-tag -y || true
+          gh release create apk-latest inCruz.apk --target "$GITHUB_SHA" --title "inCruz APK (ultima version)" --notes "Descarga inCruz.apk, instalalo y abre la app."
