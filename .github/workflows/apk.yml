@@ -431,5 +431,14 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           cp android/app/build/outputs/apk/debug/app-debug.apk inCruz.apk
-          gh release delete apk-latest --cleanup-tag -y || true
-          gh release create apk-latest inCruz.apk --target "$GITHUB_SHA" --title "inCruz APK (ultima version)" --notes "Descarga inCruz.apk, instalalo y abre la app."
+          if gh release view apk-latest >/dev/null 2>&1; then
+            # el release ya existe: mover el tag al commit actual y reemplazar el APK
+            gh api -X PATCH "repos/$GH_REPO/git/refs/tags/apk-latest" \
+              -f sha="$GITHUB_SHA" -F force=true
+            gh release upload apk-latest inCruz.apk --clobber
+          else
+            gh release create apk-latest inCruz.apk \
+              --target "$GITHUB_SHA" \
+              --title "inCruz APK (ultima version)" \
+              --notes "Descarga inCruz.apk, instalalo y abre la app."
+          fi
