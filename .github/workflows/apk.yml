@@ -288,6 +288,7 @@ jobs:
           cat > "$PKG_DIR/MainActivity.java" <<'EOF_JAVA'
           package __APPID__;
 
+          import android.content.Intent;
           import android.os.Bundle;
           import com.getcapacitor.BridgeActivity;
 
@@ -295,6 +296,9 @@ jobs:
               @Override
               public void onCreate(Bundle savedInstanceState) {
                   registerPlugin(BubblePlugin.class);
+                  // al reabrir desde "recientes" Android repite la ultima ubicacion recibida: se descarta
+                  Intent in = getIntent();
+                  if (in != null && (in.getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) in.setData(null);
                   super.onCreate(savedInstanceState);
               }
           }
@@ -405,6 +409,17 @@ jobs:
               </service>
           '''
           m = m.replace('</application>', svc + '    </application>', 1)
+          # "Abrir con inCruz": ubicaciones que llegan desde WhatsApp u otras apps
+          geo = ''.join('''
+              <intent-filter>
+                  <action android:name="android.intent.action.VIEW" />
+                  <category android:name="android.intent.category.DEFAULT" />
+                  <category android:name="android.intent.category.BROWSABLE" />
+                  <data android:scheme="%s" />
+              </intent-filter>
+          ''' % x for x in ('geo', 'google.navigation'))
+          assert '</activity>' in m, 'No se encontro MainActivity en el manifest'
+          m = m.replace('</activity>', geo + '    </activity>', 1)
           open(p, 'w', encoding='utf-8').write(m)
 
           h = open('www/index.html', encoding='utf-8').read()
