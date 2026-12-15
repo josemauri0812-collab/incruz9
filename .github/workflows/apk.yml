@@ -109,6 +109,7 @@ jobs:
           cat > "$PKG_DIR/BubbleService.java" <<'EOF_JAVA'
           package __APPID__;
 
+          import android.animation.ObjectAnimator;
           import android.animation.ValueAnimator;
           import android.app.Notification;
           import android.app.NotificationChannel;
@@ -129,6 +130,8 @@ jobs:
           import android.view.MotionEvent;
           import android.view.View;
           import android.view.WindowManager;
+          import android.view.animation.OvershootInterpolator;
+          import android.widget.FrameLayout;
           import android.widget.ImageView;
           import android.widget.LinearLayout;
           import android.widget.TextView;
@@ -136,8 +139,17 @@ jobs:
           public class BubbleService extends Service {
               public static volatile boolean running = false;
 
+              // paleta de la app (--ink, --lime)
+              private static final int INK = Color.rgb(11, 11, 15);
+              private static final int INK2 = Color.rgb(27, 27, 36);
+              private static final int LIME = Color.rgb(180, 255, 42);
+              private static final int MUTED = Color.rgb(154, 163, 181);
+
               private WindowManager wm;
-              private LinearLayout pill;
+              private FrameLayout root;      // ventana (deja margen para la sombra)
+              private LinearLayout pill;     // la pildora
+              private View dot;
+              private ObjectAnimator pulse;
               private WindowManager.LayoutParams lp;
 
               @Override public IBinder onBind(Intent intent) { return null; }
@@ -145,7 +157,7 @@ jobs:
               @Override
               public int onStartCommand(Intent intent, int flags, int startId) {
                   startAsForeground();
-                  if (pill == null) {
+                  if (root == null) {
                       String label = intent != null ? intent.getStringExtra("text") : null;
                       createPill(label == null || label.isEmpty() ? "Entrar" : label);
                   }
@@ -172,7 +184,7 @@ jobs:
                       nm.createNotificationChannel(new NotificationChannel(ch, "Acceso rapido", NotificationManager.IMPORTANCE_MIN));
                   }
                   Notification.Builder b = Build.VERSION.SDK_INT >= 26 ? new Notification.Builder(this, ch) : new Notification.Builder(this);
-                  b.setContentTitle("Estas en linea").setContentText("Toca para volver a la app")
+                  b.setContentTitle("Est\u00e1s en l\u00ednea").setContentText("Toca para volver a la app")
                           .setSmallIcon(getApplicationInfo().icon).setOngoing(true);
                   Intent li = launchIntent();
                   if (li != null) {
@@ -186,47 +198,114 @@ jobs:
 
               private int dp(int v) { return (int) (v * getResources().getDisplayMetrics().density + 0.5f); }
 
+              // Poppins (la fuente de la app) si se pudo descargar al compilar; si no, la del sistema
+              private Typeface font(String file, Typeface fallback) {
+                  try { return Typeface.createFromAsset(getAssets(), "fonts/" + file); } catch (Exception e) { return fallback; }
+              }
+
+              private GradientDrawable shape(int color, int radiusDp, boolean oval) {
+                  GradientDrawable g = new GradientDrawable();
+                  if (oval) g.setShape(GradientDrawable.OVAL);
+                  g.setColor(color);
+                  if (!oval) g.setCornerRadius(dp(radiusDp));
+                  return g;
+              }
+
               private void createPill(String label) {
                   wm = (WindowManager) getSystemService(WINDOW_SERVICE);
+                  Typeface semi = font("Poppins-SemiBold.ttf", Build.VERSION.SDK_INT >= 21 ? Typeface.create("sans-serif-medium", Typeface.NORMAL) : Typeface.DEFAULT_BOLD);
+                  Typeface bold = font("Poppins-Bold.ttf", Typeface.DEFAULT_BOLD);
+
+                  root = new FrameLayout(this);
+                  root.setClipChildren(false);
+                  root.setClipToPadding(false);
+                  root.setPadding(dp(10), dp(8), dp(10), dp(14));   // margen para que la sombra no se corte
 
                   pill = new LinearLayout(this);
                   pill.setOrientation(LinearLayout.HORIZONTAL);
                   pill.setGravity(Gravity.CENTER_VERTICAL);
-                  pill.setPadding(dp(6), dp(6), dp(20), dp(6));
-
-                  GradientDrawable bg = new GradientDrawable();
-                  bg.setColor(Color.argb(205, 11, 11, 15));            // fondo oscuro semitransparente
-                  bg.setStroke(dp(1), Color.argb(140, 180, 255, 42));  // borde lima fino
-                  bg.setCornerRadius(dp(40));
+                  pill.setPadding(dp(8), dp(8), dp(10), dp(8));
+                  GradientDrawable bg = shape(INK, 40, false);
+                  bg.setStroke(dp(1), Color.argb(40, 255, 255, 255));
                   pill.setBackground(bg);
+                  if (Build.VERSION.SDK_INT >= 21) pill.setElevation(dp(10));
+                  root.addView(pill, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT));
 
+                  // icono de la app en cuadrito redondeado (igual que los iconos de la barra del conductor)
                   ImageView icon = new ImageView(this);
+                  icon.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                  icon.setBackground(shape(INK2, 14, false));
+                  if (Build.VERSION.SDK_INT >= 21) icon.setClipToOutline(true);
                   int id = getResources().getIdentifier("ic_pill", "drawable", getPackageName());
                   if (id != 0) icon.setImageResource(id);
-                  pill.addView(icon, new LinearLayout.LayoutParams(dp(38), dp(38)));
+                  pill.addView(icon, new LinearLayout.LayoutParams(dp(42), dp(42)));
+
+                  // texto: "En linea" chico arriba, accion abajo
+                  LinearLayout col = new LinearLayout(this);
+                  col.setOrientation(LinearLayout.VERTICAL);
+                  col.setPadding(dp(12), 0, dp(14), 0);
+
+                  LinearLayout st = new LinearLayout(this);
+                  st.setOrientation(LinearLayout.HORIZONTAL);
+                  st.setGravity(Gravity.CENTER_VERTICAL);
+                  dot = new View(this);
+                  dot.setBackground(shape(LIME, 0, true));
+                  st.addView(dot, new LinearLayout.LayoutParams(dp(7), dp(7)));
+                  TextView sub = new TextView(this);
+                  sub.setText("En l\u00ednea");
+                  sub.setTextColor(MUTED);
+                  sub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+                  sub.setTypeface(semi);
+                  sub.setIncludeFontPadding(false);
+                  sub.setPadding(dp(6), 0, 0, 0);
+                  st.addView(sub, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+                  col.addView(st, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
                   TextView tv = new TextView(this);
                   tv.setText(label);
                   tv.setTextColor(Color.WHITE);
-                  tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
-                  tv.setTypeface(Typeface.DEFAULT_BOLD);
-                  tv.setPadding(dp(10), 0, 0, 0);
-                  pill.addView(tv, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+                  tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17);
+                  tv.setTypeface(bold);
+                  tv.setIncludeFontPadding(false);
+                  LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+                  tlp.topMargin = dp(3);
+                  col.addView(tv, tlp);
+                  pill.addView(col, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+                  // boton lime con flecha
+                  TextView go = new TextView(this);
+                  go.setText("\u203A");
+                  go.setGravity(Gravity.CENTER);
+                  go.setTextColor(INK);
+                  go.setTextSize(TypedValue.COMPLEX_UNIT_SP, 24);
+                  go.setTypeface(bold);
+                  go.setIncludeFontPadding(false);
+                  go.setBackground(shape(LIME, 0, true));
+                  pill.addView(go, new LinearLayout.LayoutParams(dp(36), dp(36)));
+
+                  // el punto lime "late" como el indicador En linea de la app
+                  pulse = ObjectAnimator.ofFloat(dot, "alpha", 1f, 0.25f);
+                  pulse.setDuration(900);
+                  pulse.setRepeatCount(ValueAnimator.INFINITE);
+                  pulse.setRepeatMode(ValueAnimator.REVERSE);
+                  pulse.start();
 
                   int type = Build.VERSION.SDK_INT >= 26 ? WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY : WindowManager.LayoutParams.TYPE_PHONE;
                   lp = new WindowManager.LayoutParams(
                           WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
-                          type, WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT);
+                          type, WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
+                          PixelFormat.TRANSLUCENT);
                   lp.gravity = Gravity.TOP | Gravity.START;
-                  lp.x = dp(8);
+                  lp.x = 0;
                   lp.y = getResources().getDisplayMetrics().heightPixels / 3;
 
-                  pill.setOnTouchListener(new View.OnTouchListener() {
+                  root.setOnTouchListener(new View.OnTouchListener() {
                       int sx, sy; float tx, ty; boolean moved;
                       @Override public boolean onTouch(View v, MotionEvent e) {
                           switch (e.getAction()) {
                               case MotionEvent.ACTION_DOWN:
                                   sx = lp.x; sy = lp.y; tx = e.getRawX(); ty = e.getRawY(); moved = false;
+                                  pill.animate().scaleX(0.95f).scaleY(0.95f).setDuration(90).start();
                                   return true;
                               case MotionEvent.ACTION_MOVE: {
                                   float dx = e.getRawX() - tx, dy = e.getRawY() - ty;
@@ -235,9 +314,11 @@ jobs:
                                   return true;
                               }
                               case MotionEvent.ACTION_UP:
+                                  pill.animate().scaleX(1f).scaleY(1f).setDuration(120).start();
                                   if (!moved) openApp(); else snapToEdge();
                                   return true;
                               case MotionEvent.ACTION_CANCEL:
+                                  pill.animate().scaleX(1f).scaleY(1f).setDuration(120).start();
                                   snapToEdge();
                                   return true;
                           }
@@ -245,23 +326,26 @@ jobs:
                       }
                   });
 
-                  pill.setAlpha(0f);
-                  wm.addView(pill, lp);
-                  pill.animate().alpha(1f).setDuration(200).start();
+                  root.setAlpha(0f);
+                  pill.setScaleX(0.85f);
+                  pill.setScaleY(0.85f);
+                  wm.addView(root, lp);
+                  root.animate().alpha(1f).setDuration(200).start();
+                  pill.animate().scaleX(1f).scaleY(1f).setDuration(320).setInterpolator(new OvershootInterpolator(1.6f)).start();
               }
 
               private void update() {
-                  if (pill != null && pill.isAttachedToWindow()) {
-                      try { wm.updateViewLayout(pill, lp); } catch (Exception ignored) {}
+                  if (root != null && root.isAttachedToWindow()) {
+                      try { wm.updateViewLayout(root, lp); } catch (Exception ignored) {}
                   }
               }
 
               private void snapToEdge() {
-                  if (pill == null) return;
+                  if (root == null) return;
                   int w = getResources().getDisplayMetrics().widthPixels;
                   int h = getResources().getDisplayMetrics().heightPixels;
-                  int pw = pill.getWidth();
-                  int target = (lp.x + pw / 2 < w / 2) ? dp(8) : Math.max(dp(8), w - pw - dp(8));
+                  int pw = root.getWidth();
+                  int target = (lp.x + pw / 2 < w / 2) ? 0 : Math.max(0, w - pw);
                   lp.y = Math.max(dp(40), Math.min(h - dp(160), lp.y));
                   ValueAnimator va = ValueAnimator.ofInt(lp.x, target);
                   va.setDuration(180);
@@ -278,8 +362,354 @@ jobs:
               @Override
               public void onDestroy() {
                   running = false;
-                  if (pill != null && wm != null) { try { wm.removeView(pill); } catch (Exception ignored) {} }
-                  pill = null;
+                  if (pulse != null) pulse.cancel();
+                  if (root != null && wm != null) { try { wm.removeView(root); } catch (Exception ignored) {} }
+                  root = null; pill = null;
+                  super.onDestroy();
+              }
+          }
+          EOF_JAVA
+
+          cat > "$PKG_DIR/TripPlugin.java" <<'EOF_JAVA'
+          package __APPID__;
+
+          import android.content.Context;
+          import android.content.Intent;
+          import android.os.Build;
+
+          import com.getcapacitor.PluginCall;
+          import com.getcapacitor.Plugin;
+          import com.getcapacitor.PluginMethod;
+          import com.getcapacitor.annotation.CapacitorPlugin;
+
+          @CapacitorPlugin(name = "Trip")
+          public class TripPlugin extends Plugin {
+
+              // la app llama a esto cada ~2 s mientras hay un viaje activo: sirve de "senal de vida" y de entrega de credenciales
+              @PluginMethod
+              public void update(PluginCall call) {
+                  String rideId = call.getString("rideId");
+                  if (rideId == null || rideId.isEmpty()) { call.reject("sin_viaje"); return; }
+                  Context c = getContext();
+                  TripService.configure(c, rideId, call.getString("uid"), call.getString("idToken"),
+                          call.getString("refreshToken"), call.getString("apiKey"), call.getString("dbUrl"));
+                  if (!TripService.running) {
+                      try {
+                          Intent i = new Intent(c, TripService.class);
+                          if (Build.VERSION.SDK_INT >= 26) c.startForegroundService(i); else c.startService(i);
+                      } catch (Exception e) { call.reject("no_inicia"); return; }
+                  }
+                  call.resolve();
+              }
+
+              @PluginMethod
+              public void stop(PluginCall call) {
+                  Context c = getContext();
+                  TripService.clear(c);
+                  c.stopService(new Intent(c, TripService.class));
+                  call.resolve();
+              }
+          }
+          EOF_JAVA
+
+          cat > "$PKG_DIR/TripService.java" <<'EOF_JAVA'
+          package __APPID__;
+
+          import android.app.Notification;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
+          import android.app.PendingIntent;
+          import android.app.Service;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.content.pm.ServiceInfo;
+          import android.location.Location;
+          import android.location.LocationListener;
+          import android.location.LocationManager;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.os.Handler;
+          import android.os.HandlerThread;
+          import android.os.IBinder;
+          import android.util.Base64;
+
+          import org.json.JSONArray;
+          import org.json.JSONObject;
+
+          import java.io.ByteArrayOutputStream;
+          import java.io.InputStream;
+          import java.io.OutputStream;
+          import java.net.HttpURLConnection;
+          import java.net.URL;
+          import java.net.URLEncoder;
+
+          /**
+           * Mantiene vivo el viaje del conductor aunque se cierre la app (deslizar en "cerrar todo").
+           * Mientras la app esta abierta, ella publica la posicion. Si deja de dar senales de vida
+           * (la cierran o Android la mata), este servicio toma el relevo: sigue el GPS y escribe
+           * rides/{id}/driverPos en Firebase por REST, igual que lo haria la app.
+           */
+          public class TripService extends Service {
+              public static volatile boolean running = false;
+
+              private static final String PREFS = "trip";
+              private static final long VIVA_MS = 8000;               // sin senal de la app en 8 s = la app no esta
+              private static final long MAX_MS = 12L * 3600 * 1000;   // limite de seguridad: 12 h
+
+              private static volatile String rideId, uid, idToken, refreshToken, apiKey, dbUrl;
+              private static volatile long tokenExp = 0, beat = 0, startedAt = 0;
+              private static long savedAt = 0;
+
+              // ---------- configuracion (la manda la app cada 2 s) ----------
+              public static synchronized void configure(Context c, String ride, String u, String tok, String refresh, String key, String url) {
+                  boolean cambio = ride != null && !ride.equals(rideId);
+                  rideId = ride; uid = u; apiKey = key; dbUrl = url;
+                  if (tok != null && !tok.isEmpty()) { idToken = tok; tokenExp = jwtExp(tok); }
+                  if (refresh != null && !refresh.isEmpty()) refreshToken = refresh;
+                  long now = System.currentTimeMillis();
+                  beat = now;
+                  if (cambio) startedAt = now;
+                  if (cambio || now - savedAt > 60000) save(c);
+              }
+
+              public static synchronized void clear(Context c) {
+                  rideId = null; idToken = null; tokenExp = 0; beat = 0;
+                  try { c.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().clear().apply(); } catch (Exception ignored) {}
+              }
+
+              private static void save(Context c) {
+                  try {
+                      savedAt = System.currentTimeMillis();
+                      c.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                              .putString("rideId", rideId).putString("uid", uid).putString("idToken", idToken)
+                              .putString("refreshToken", refreshToken).putString("apiKey", apiKey).putString("dbUrl", dbUrl)
+                              .putLong("startedAt", startedAt).apply();
+                  } catch (Exception ignored) {}
+              }
+
+              private static void load(Context c) {
+                  try {
+                      SharedPreferences sp = c.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+                      rideId = sp.getString("rideId", null); uid = sp.getString("uid", null);
+                      idToken = sp.getString("idToken", null); refreshToken = sp.getString("refreshToken", null);
+                      apiKey = sp.getString("apiKey", null); dbUrl = sp.getString("dbUrl", null);
+                      startedAt = sp.getLong("startedAt", System.currentTimeMillis());
+                      tokenExp = idToken != null ? jwtExp(idToken) : 0;
+                  } catch (Exception ignored) {}
+              }
+
+              private static long jwtExp(String t) {
+                  try {
+                      String[] p = t.split("\\.");
+                      byte[] b = Base64.decode(p[1], Base64.URL_SAFE | Base64.NO_PADDING | Base64.NO_WRAP);
+                      return new JSONObject(new String(b, "UTF-8")).getLong("exp") * 1000L;
+                  } catch (Exception e) { return 0; }
+              }
+
+              // ---------- servicio ----------
+              private HandlerThread ht;
+              private Handler h;
+              private LocationManager lm;
+              private LocationListener ll;
+              private boolean locOn = false;
+              private volatile Location last, sent;
+              private volatile float heading = 0;
+              private volatile long lastGpsAt = 0;
+              private long lastPut = 0, lastStatus = 0;
+
+              @Override public IBinder onBind(Intent intent) { return null; }
+
+              @Override
+              public void onCreate() {
+                  super.onCreate();
+                  running = true;
+                  if (rideId == null) load(this);   // Android reinicio el servicio: se retoma el viaje guardado
+                  ht = new HandlerThread("trip-keep");
+                  ht.start();
+                  h = new Handler(ht.getLooper());
+              }
+
+              @Override
+              public int onStartCommand(Intent intent, int flags, int startId) {
+                  try { startAsForeground(); } catch (Exception e) { stopSelf(); return START_NOT_STICKY; }
+                  if (rideId == null) { stopSelf(); return START_NOT_STICKY; }
+                  startLocation();
+                  h.removeCallbacks(tick);
+                  h.postDelayed(tick, 1000);
+                  return START_STICKY;   // si Android lo mata, lo vuelve a levantar
+              }
+
+              private final Runnable tick = new Runnable() {
+                  @Override public void run() {
+                      try { work(); } catch (Throwable ignored) {}
+                      if (running && h != null) h.postDelayed(this, 1000);
+                  }
+              };
+
+              private void finish() {
+                  clear(this);
+                  stopSelf();
+              }
+
+              private void work() {
+                  long now = System.currentTimeMillis();
+                  if (rideId == null || now - startedAt > MAX_MS) { finish(); return; }
+                  if (now - beat < VIVA_MS) return;   // la app esta abierta y publica ella misma
+
+                  // la app no esta: cada 15 s se confirma que el viaje siga activo (si lo cancelaron o termino, se apaga solo)
+                  if (now - lastStatus > 15000) {
+                      lastStatus = now;
+                      if (!viajeActivo()) { finish(); return; }
+                  }
+                  Location l = last;
+                  if (l == null || l == sent || now - lastPut < 2000) return;
+                  if (!ensureToken()) return;
+                  try {
+                      JSONObject j = new JSONObject();
+                      j.put("pos", new JSONArray().put(l.getLongitude()).put(l.getLatitude()));
+                      j.put("heading", Math.round(heading));
+                      j.put("acc", Math.round(l.getAccuracy()));
+                      j.put("ts", new JSONObject().put(".sv", "timestamp"));
+                      Res r = http("PATCH", dbUrl + "/rides/" + enc(rideId) + "/driverPos.json?auth=" + enc(idToken), j.toString(), "application/json");
+                      if (r == null) return;
+                      if (r.code == 200) { lastPut = now; sent = l; }
+                      else if (r.code == 401 || r.code == 403) tokenExp = 0;   // token vencido: se renueva en el proximo ciclo
+                  } catch (Exception ignored) {}
+              }
+
+              // ---------- GPS ----------
+              private void startLocation() {
+                  if (locOn) return;
+                  try {
+                      lm = (LocationManager) getSystemService(Context.LOCATION_SERVICE);
+                      ll = new LocationListener() {
+                          @Override public void onLocationChanged(Location l) { accept(l); }
+                          @Override public void onStatusChanged(String p, int s, Bundle e) {}
+                          @Override public void onProviderEnabled(String p) {}
+                          @Override public void onProviderDisabled(String p) {}
+                      };
+                      if (lm.isProviderEnabled(LocationManager.GPS_PROVIDER)) lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, 1000, 0, ll, ht.getLooper());
+                      if (lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) lm.requestLocationUpdates(LocationManager.NETWORK_PROVIDER, 3000, 0, ll, ht.getLooper());
+                      locOn = true;
+                  } catch (SecurityException e) {
+                      // sin permiso de ubicacion "todo el tiempo": no hay nada que hacer
+                  } catch (Exception ignored) {}
+              }
+
+              private void accept(Location l) {
+                  long now = System.currentTimeMillis();
+                  boolean gps = LocationManager.GPS_PROVIDER.equals(l.getProvider());
+                  if (gps) lastGpsAt = now; else if (now - lastGpsAt < 10000) return;   // la red solo sirve si el GPS esta mudo
+                  if (l.hasBearing()) heading = l.getBearing();
+                  last = l;
+              }
+
+              // ---------- Firebase por REST ----------
+              private boolean viajeActivo() {
+                  if (!ensureToken()) return true;   // sin token no se puede saber: se asume activo
+                  Res r = http("GET", dbUrl + "/rides/" + enc(rideId) + "/status.json?auth=" + enc(idToken), null, null);
+                  if (r == null) return true;
+                  if (r.code == 401 || r.code == 403) { tokenExp = 0; return true; }
+                  if (r.code != 200) return true;
+                  String b = r.body == null ? "" : r.body.trim();
+                  return b.equals("\"buscando\"") || b.equals("\"aceptado\"") || b.equals("\"esperando\"") || b.equals("\"viaje\"");
+              }
+
+              private boolean ensureToken() {
+                  long now = System.currentTimeMillis();
+                  if (idToken != null && tokenExp - now > 90000) return true;
+                  if (refreshToken == null || apiKey == null) return idToken != null && tokenExp > now;
+                  try {
+                      Res r = http("POST", "https://securetoken.googleapis.com/v1/token?key=" + enc(apiKey),
+                              "grant_type=refresh_token&refresh_token=" + enc(refreshToken), "application/x-www-form-urlencoded");
+                      if (r == null || r.code != 200) return idToken != null && tokenExp > now;
+                      JSONObject j = new JSONObject(r.body);
+                      idToken = j.getString("id_token");
+                      String rt = j.optString("refresh_token", "");
+                      if (!rt.isEmpty()) refreshToken = rt;
+                      long exp = jwtExp(idToken);
+                      tokenExp = exp > 0 ? exp : now + j.optLong("expires_in", 3600) * 1000L;
+                      save(this);
+                      return true;
+                  } catch (Exception e) { return false; }
+              }
+
+              private static class Res { int code; String body; }
+
+              private static String enc(String s) {
+                  try { return URLEncoder.encode(s == null ? "" : s, "UTF-8"); } catch (Exception e) { return ""; }
+              }
+
+              private Res http(String method, String url, String body, String ctype) {
+                  HttpURLConnection c = null;
+                  try {
+                      c = (HttpURLConnection) new URL(url).openConnection();
+                      c.setConnectTimeout(8000);
+                      c.setReadTimeout(8000);
+                      boolean patch = "PATCH".equals(method);
+                      c.setRequestMethod(patch ? "POST" : method);
+                      if (patch) c.setRequestProperty("X-HTTP-Method-Override", "PATCH");   // HttpURLConnection no trae PATCH
+                      if (body != null) {
+                          c.setDoOutput(true);
+                          c.setRequestProperty("Content-Type", ctype);
+                          byte[] b = body.getBytes("UTF-8");
+                          c.setFixedLengthStreamingMode(b.length);
+                          OutputStream o = c.getOutputStream();
+                          o.write(b);
+                          o.close();
+                      }
+                      Res r = new Res();
+                      r.code = c.getResponseCode();
+                      InputStream in = r.code >= 400 ? c.getErrorStream() : c.getInputStream();
+                      r.body = readAll(in);
+                      return r;
+                  } catch (Exception e) {
+                      return null;
+                  } finally {
+                      if (c != null) c.disconnect();
+                  }
+              }
+
+              private static String readAll(InputStream in) {
+                  if (in == null) return "";
+                  try {
+                      ByteArrayOutputStream out = new ByteArrayOutputStream();
+                      byte[] buf = new byte[1024];
+                      int n;
+                      while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                      in.close();
+                      return out.toString("UTF-8");
+                  } catch (Exception e) { return ""; }
+              }
+
+              // ---------- notificacion fija (obligatoria para un servicio en primer plano) ----------
+              private void startAsForeground() {
+                  String ch = "trip";
+                  NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+                  if (Build.VERSION.SDK_INT >= 26) {
+                      nm.createNotificationChannel(new NotificationChannel(ch, "Viaje en curso", NotificationManager.IMPORTANCE_LOW));
+                  }
+                  Notification.Builder b = Build.VERSION.SDK_INT >= 26 ? new Notification.Builder(this, ch) : new Notification.Builder(this);
+                  b.setContentTitle("Viaje en curso").setContentText("inCruz sigue compartiendo tu ubicaci\u00f3n")
+                          .setSmallIcon(getApplicationInfo().icon).setOngoing(true);
+                  Intent li = getPackageManager().getLaunchIntentForPackage(getPackageName());
+                  if (li != null) {
+                      li.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
+                      int fl = PendingIntent.FLAG_UPDATE_CURRENT | (Build.VERSION.SDK_INT >= 23 ? PendingIntent.FLAG_IMMUTABLE : 0);
+                      b.setContentIntent(PendingIntent.getActivity(this, 1, li, fl));
+                  }
+                  Notification n = b.build();
+                  if (Build.VERSION.SDK_INT >= 29) startForeground(8, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION);
+                  else startForeground(8, n);
+              }
+
+              @Override
+              public void onDestroy() {
+                  running = false;
+                  try { if (lm != null && ll != null) lm.removeUpdates(ll); } catch (Exception ignored) {}
+                  if (h != null) h.removeCallbacksAndMessages(null);
+                  if (ht != null) ht.quitSafely();
                   super.onDestroy();
               }
           }
@@ -296,6 +726,7 @@ jobs:
               @Override
               public void onCreate(Bundle savedInstanceState) {
                   registerPlugin(BubblePlugin.class);
+                  registerPlugin(TripPlugin.class);
                   // al reabrir desde "recientes" Android repite la ultima ubicacion recibida: se descarta
                   Intent in = getIntent();
                   if (in != null && (in.getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) in.setData(null);
@@ -350,6 +781,7 @@ jobs:
           (function () {
             const cap = window.Capacitor;
             const Bubble = () => cap && cap.Plugins && cap.Plugins.Bubble;
+            const Trip = () => cap && cap.Plugins && cap.Plugins.Trip;
             const App = () => cap && cap.Plugins && cap.Plugins.App;
             if (!Bubble() || !App()) return;                  // en navegador no hace nada
 
@@ -385,10 +817,39 @@ jobs:
               setTimeout(() => { Bubble().requestPermission().catch(() => {}); pidiendo = false; }, 1800);
             }
 
-            App().addListener('appStateChange', s => { enSegundoPlano = !s.isActive; sync(); });
+            // ---- VIAJE QUE SIGUE AUNQUE SE CIERRE LA APP ----
+            // Mientras hay viaje activo, la app avisa cada 2 s al servicio nativo ("sigo viva") y le pasa sus credenciales.
+            // Si la app se cierra o Android la mata, el servicio sigue publicando la posicion en Firebase.
+            let tripOn = false, tripBusy = false;
+            const viajeActivo = () => {
+              try { return role === 'c' && !!ride && ['aceptado', 'esperando', 'viaje'].indexOf(ride.status) >= 0; } catch (e) { return false; }
+            };
+            async function tripSync() {
+              if (!Trip() || tripBusy) return; tripBusy = true;
+              try {
+                if (viajeActivo()) {
+                  const u = firebase.auth().currentUser;
+                  if (u) {
+                    const tok = await u.getIdToken();
+                    await Trip().update({ rideId: ride.id, uid: u.uid, idToken: tok, refreshToken: u.refreshToken, apiKey: firebaseConfig.apiKey, dbUrl: firebaseConfig.databaseURL });
+                    tripOn = true;
+                  }
+                } else if (tripOn) { await Trip().stop(); tripOn = false; }
+              } catch (e) {} finally { tripBusy = false; }
+            }
+
+            App().addListener('appStateChange', s => { enSegundoPlano = !s.isActive; sync(); tripSync(); });
             setInterval(() => { sync(); pedirPermiso(); }, 1000);
+            setInterval(tripSync, 2000);
           })();
           EOF_JS
+
+      - name: Fuente Poppins para la pildora
+        run: |
+          mkdir -p android/app/src/main/assets/fonts
+          for f in Poppins-SemiBold Poppins-Bold; do
+            curl -fsSL --retry 3 -o "android/app/src/main/assets/fonts/$f.ttf" "https://github.com/google/fonts/raw/main/ofl/poppins/$f.ttf" || echo "No se pudo bajar $f: la pildora usara la fuente del sistema"
+          done
 
       - name: Permisos, servicio e index
         run: |
@@ -407,6 +868,7 @@ jobs:
               <service android:name=".BubbleService" android:exported="false" android:foregroundServiceType="specialUse">
                   <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="Boton flotante para volver rapido a la app" />
               </service>
+              <service android:name=".TripService" android:exported="false" android:foregroundServiceType="location" android:stopWithTask="false" />
           '''
           m = m.replace('</application>', svc + '    </application>', 1)
           # "Abrir con inCruz": ubicaciones que llegan desde WhatsApp u otras apps
