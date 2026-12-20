@@ -138,11 +138,11 @@ jobs:
           public class BubbleService extends Service {
               public static volatile boolean running = false;
 
-              // paleta de la app (--ink, --lime)
-              private static final int INK = Color.rgb(11, 11, 15);
-              private static final int INK2 = Color.rgb(27, 27, 36);
-              private static final int LIME = Color.rgb(180, 255, 42);
-              private static final int MUTED = Color.rgb(154, 163, 181);
+              // paleta de la app (--ink, --dk, --mut y --lime, que ahora es rojo)
+              private static final int INK = Color.rgb(11, 11, 11);        // #0b0b0b
+              private static final int INK2 = Color.rgb(28, 28, 28);       // #1c1c1c
+              private static final int ROJO = Color.rgb(225, 29, 46);     // #e11d2e
+              private static final int MUTED = Color.rgb(176, 176, 176);   // #b0b0b0 (texto sobre fondo oscuro)
 
               private WindowManager wm;
               private FrameLayout root;      // ventana (deja margen para la sombra)
@@ -253,7 +253,7 @@ jobs:
                   st.setOrientation(LinearLayout.HORIZONTAL);
                   st.setGravity(Gravity.CENTER_VERTICAL);
                   dot = new View(this);
-                  dot.setBackground(shape(LIME, 0, true));
+                  dot.setBackground(shape(ROJO, 0, true));
                   st.addView(dot, new LinearLayout.LayoutParams(dp(7), dp(7)));
                   TextView sub = new TextView(this);
                   sub.setText("En l\u00ednea");
@@ -276,18 +276,18 @@ jobs:
                   col.addView(tv, tlp);
                   pill.addView(col, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
-                  // boton lime con flecha
+                  // boton rojo con flecha blanca
                   TextView go = new TextView(this);
                   go.setText("\u203A");
                   go.setGravity(Gravity.CENTER);
-                  go.setTextColor(INK);
+                  go.setTextColor(Color.WHITE);
                   go.setTextSize(TypedValue.COMPLEX_UNIT_SP, 24);
                   go.setTypeface(bold);
                   go.setIncludeFontPadding(false);
-                  go.setBackground(shape(LIME, 0, true));
+                  go.setBackground(shape(ROJO, 0, true));
                   pill.addView(go, new LinearLayout.LayoutParams(dp(36), dp(36)));
 
-                  // el punto lime "late" como el indicador En linea de la app
+                  // el punto rojo "late" como el indicador En linea de la app
                   pulse = ObjectAnimator.ofFloat(dot, "alpha", 1f, 0.25f);
                   pulse.setDuration(900);
                   pulse.setRepeatCount(ValueAnimator.INFINITE);
@@ -724,6 +724,508 @@ jobs:
           }
           EOF_JAVA
 
+          cat > "$PKG_DIR/PaxPlugin.java" <<'EOF_JAVA'
+          package __APPID__;
+
+          import android.content.Context;
+          import android.content.Intent;
+          import android.os.Build;
+
+          import com.getcapacitor.Plugin;
+          import com.getcapacitor.PluginCall;
+          import com.getcapacitor.PluginMethod;
+          import com.getcapacitor.annotation.CapacitorPlugin;
+
+          @CapacitorPlugin(name = "Pax")
+          public class PaxPlugin extends Plugin {
+
+              // la app llama a esto cada ~2 s mientras el pasajero tiene un viaje activo: entrega credenciales y datos; el servicio hace el resto
+              @PluginMethod
+              public void update(PluginCall call) {
+                  String rideId = call.getString("rideId");
+                  if (rideId == null || rideId.isEmpty()) { call.reject("sin_viaje"); return; }
+                  Context c = getContext();
+                  long tEsp = 0;
+                  try { tEsp = Long.parseLong(call.getString("tEspera", "0")); } catch (Exception ignored) {}
+                  PaxService.configure(c, rideId, call.getString("uid"), call.getString("idToken"), call.getString("refreshToken"),
+                          call.getString("apiKey"), call.getString("dbUrl"), call.getString("nombre"), call.getString("auto"),
+                          call.getString("placa"), call.getString("dest"), tEsp);
+                  if (!PaxService.running) {
+                      try {
+                          Intent i = new Intent(c, PaxService.class);
+                          if (Build.VERSION.SDK_INT >= 26) c.startForegroundService(i); else c.startService(i);
+                      } catch (Exception e) { call.reject("no_inicia"); return; }
+                  }
+                  call.resolve();
+              }
+
+              @PluginMethod
+              public void stop(PluginCall call) {
+                  Context c = getContext();
+                  PaxService.clear(c);
+                  c.stopService(new Intent(c, PaxService.class));
+                  call.resolve();
+              }
+          }
+          EOF_JAVA
+
+          cat > "$PKG_DIR/PaxService.java" <<'EOF_JAVA'
+          package __APPID__;
+
+          import android.app.Notification;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
+          import android.app.PendingIntent;
+          import android.app.Service;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.content.pm.ServiceInfo;
+          import android.graphics.Bitmap;
+          import android.graphics.BitmapFactory;
+          import android.media.AudioAttributes;
+          import android.media.RingtoneManager;
+          import android.os.Build;
+          import android.os.Handler;
+          import android.os.HandlerThread;
+          import android.os.IBinder;
+          import android.os.VibrationEffect;
+          import android.os.Vibrator;
+          import android.util.Base64;
+
+          import org.json.JSONObject;
+
+          import java.io.ByteArrayOutputStream;
+          import java.io.InputStream;
+          import java.io.OutputStream;
+          import java.net.HttpURLConnection;
+          import java.net.URL;
+          import java.net.URLEncoder;
+          import java.util.Locale;
+
+          /**
+           * Avisos del pasajero 100% nativos. Ya no dependen del WebView (Android lo congela en segundo plano):
+           * este servicio consulta Firebase cada ~1.5 s por REST, publica las notificaciones y hace vibrar el celular.
+           * El cronometro de espera lo dibuja el propio sistema (setUsesChronometer): nunca se traba ni se atrasa.
+           */
+          public class PaxService extends Service {
+              public static volatile boolean running = false;
+
+              private static final String PREFS = "pax";
+              private static final String CH_ALERT = "pax_alert_v2", CH_STATUS = "pax_status_v2";
+              private static final int ID_STATUS = 9, ID_ALERT = 10;
+              private static final int ROJO = 0xFFE11D2E;                                   // --lime de la app (rojo)
+              private static final long POLL_MS = 1500, DRV_MS = 4000, MAX_MS = 6L * 3600 * 1000;
+              private static final long[] PATRON = {0, 300, 150, 300, 150, 600};
+              private static final String[] COLORES = {"blanco", "negro", "gris", "plata", "plateado", "rojo", "guindo", "azul", "celeste", "verde", "amarillo", "naranja", "caf\u00e9", "beige", "dorado", "morado"};
+
+              private static volatile String rideId, uid, idToken, refreshToken, apiKey, dbUrl;
+              private static volatile String nombre = "", auto = "", placa = "", dest = "", stage = "";
+              private static volatile long tokenExp = 0, startedAt = 0, tEspera = 0, tEsperaJs = 0;
+              private static long savedAt = 0;
+
+              // ---------- configuracion (la manda la app cada 2 s mientras esta viva) ----------
+              public static synchronized void configure(Context c, String ride, String u, String tok, String refresh, String key, String url,
+                                                        String nom, String au, String pl, String de, long tEsp) {
+                  long now = System.currentTimeMillis();
+                  boolean cambio = ride != null && !ride.equals(rideId);
+                  rideId = ride; uid = u; apiKey = key; dbUrl = url;
+                  if (cambio) { startedAt = now; stage = ""; nombre = ""; auto = ""; placa = ""; dest = ""; tEspera = 0; tEsperaJs = 0; }
+                  if (nom != null && !nom.isEmpty()) nombre = nom;
+                  if (au != null && !au.isEmpty()) auto = au;
+                  if (pl != null && !pl.isEmpty()) placa = pl;
+                  if (de != null && !de.isEmpty()) dest = de;
+                  if (tEsp > 0) tEsperaJs = tEsp;
+                  if (tok != null && !tok.isEmpty()) { idToken = tok; tokenExp = jwtExp(tok); }
+                  if (refresh != null && !refresh.isEmpty()) refreshToken = refresh;
+                  if (cambio || now - savedAt > 60000) save(c);
+              }
+
+              public static synchronized void clear(Context c) {
+                  rideId = null; idToken = null; tokenExp = 0; stage = ""; nombre = ""; auto = ""; placa = ""; dest = ""; tEspera = 0; tEsperaJs = 0;
+                  try { c.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().clear().apply(); } catch (Exception ignored) {}
+              }
+
+              private static void save(Context c) {
+                  try {
+                      savedAt = System.currentTimeMillis();
+                      c.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                              .putString("rideId", rideId).putString("uid", uid).putString("idToken", idToken)
+                              .putString("refreshToken", refreshToken).putString("apiKey", apiKey).putString("dbUrl", dbUrl)
+                              .putString("nombre", nombre).putString("auto", auto).putString("placa", placa).putString("dest", dest)
+                              .putString("stage", stage).putLong("startedAt", startedAt).putLong("tEspera", tEspera).putLong("tEsperaJs", tEsperaJs).apply();
+                  } catch (Exception ignored) {}
+              }
+
+              private static void load(Context c) {
+                  try {
+                      SharedPreferences sp = c.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+                      rideId = sp.getString("rideId", null); uid = sp.getString("uid", null);
+                      idToken = sp.getString("idToken", null); refreshToken = sp.getString("refreshToken", null);
+                      apiKey = sp.getString("apiKey", null); dbUrl = sp.getString("dbUrl", null);
+                      nombre = sp.getString("nombre", ""); auto = sp.getString("auto", ""); placa = sp.getString("placa", ""); dest = sp.getString("dest", "");
+                      stage = sp.getString("stage", ""); startedAt = sp.getLong("startedAt", System.currentTimeMillis());
+                      tEspera = sp.getLong("tEspera", 0); tEsperaJs = sp.getLong("tEsperaJs", 0);
+                      tokenExp = idToken != null ? jwtExp(idToken) : 0;
+                  } catch (Exception ignored) {}
+              }
+
+              private static long jwtExp(String t) {
+                  try {
+                      String[] p = t.split("\\.");
+                      byte[] b = Base64.decode(p[1], Base64.URL_SAFE | Base64.NO_PADDING | Base64.NO_WRAP);
+                      return new JSONObject(new String(b, "UTF-8")).getLong("exp") * 1000L;
+                  } catch (Exception e) { return 0; }
+              }
+
+              // ---------- servicio ----------
+              private HandlerThread ht;
+              private Handler h;
+              private long lastPoll = 0, lastDrv = 0;
+              private int min = -1;
+              private double km = Double.NaN;
+              private String lastTxt = "";
+              private Bitmap big;
+
+              @Override public IBinder onBind(Intent intent) { return null; }
+
+              @Override
+              public void onCreate() {
+                  super.onCreate();
+                  running = true;
+                  if (rideId == null) load(this);   // Android reinicio el servicio: se retoma el viaje guardado
+                  ht = new HandlerThread("pax-watch");
+                  ht.start();
+                  h = new Handler(ht.getLooper());
+              }
+
+              @Override
+              public int onStartCommand(Intent intent, int flags, int startId) {
+                  try { startAsForeground(); } catch (Exception e) { stopSelf(); return START_NOT_STICKY; }
+                  if (rideId == null) { stopSelf(); return START_NOT_STICKY; }
+                  h.removeCallbacks(tick);
+                  h.post(tick);
+                  return START_STICKY;
+              }
+
+              private final Runnable tick = new Runnable() {
+                  @Override public void run() {
+                      try { work(); } catch (Throwable ignored) {}
+                      if (running && h != null) h.postDelayed(this, 500);
+                  }
+              };
+
+              private void finish() {
+                  clear(this);
+                  try { ((NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE)).cancel(ID_ALERT); } catch (Exception ignored) {}
+                  stopSelf();
+              }
+
+              private void work() {
+                  long now = System.currentTimeMillis();
+                  if (rideId == null || now - startedAt > MAX_MS) { finish(); return; }
+                  if (now - lastPoll < POLL_MS) return;
+                  lastPoll = now;
+                  if (!ensureToken()) return;
+                  Res r = http("GET", dbUrl + "/rides/" + enc(rideId) + "/status.json?auth=" + enc(idToken), null, null);
+                  if (r == null) return;
+                  if (r.code == 401 || r.code == 403) { tokenExp = 0; return; }   // token vencido: se renueva en el proximo ciclo
+                  if (r.code != 200) return;
+                  String st = unq(r.body);
+                  if (st == null) { if (now - startedAt > 30000) finish(); return; }   // el viaje aun no existe en Firebase (o ya no)
+
+                  if (st.equals("buscando")) {
+                      if (!"busca".equals(stage)) {
+                          min = -1; km = Double.NaN; nombre = ""; auto = ""; placa = "";
+                          cambiar("busca", false);
+                      } else refrescar();
+                  } else if (st.equals("aceptado")) {
+                      if (stage.isEmpty() || stage.equals("busca")) {
+                          leerChofer();                                          // nombre, auto y placa directo de Firebase
+                          if (nombre.isEmpty() && now - startedAt < 4000) return;   // espera un instante a que lleguen los datos
+                          min = -1; km = Double.NaN; lastDrv = 0;
+                          cambiar("asig", true);
+                          return;
+                      }
+                      leerPos(now);
+                      if (min >= 0 && !stage.equals("camino")) cambiar("camino", false); else refrescar();
+                  } else if (st.equals("esperando")) {
+                      if (!stage.equals("espera")) {
+                          if (nombre.isEmpty()) leerChofer();
+                          tEspera = leerTEspera(now);
+                          cambiar("espera", true);
+                      } else refrescar();
+                  } else if (st.equals("viaje")) {
+                      if (!stage.equals("viaje")) {
+                          if (nombre.isEmpty()) leerChofer();
+                          min = -1; km = Double.NaN; lastDrv = 0;
+                          leerPos(now);
+                          cambiar("viaje", true);
+                      } else { leerPos(now); refrescar(); }
+                  } else {
+                      finish();   // fin, cancelado, cancelado_conductor...
+                  }
+              }
+
+              // ---------- lectura de Firebase ----------
+              private void leerChofer() {
+                  try {
+                      Res r = http("GET", dbUrl + "/rides/" + enc(rideId) + "/driver.json?auth=" + enc(idToken), null, null);
+                      if (r == null || r.code != 200) return;
+                      JSONObject d = new JSONObject(r.body);
+                      String n = d.optString("nombre", ""), p = d.optString("placa", ""), car = d.optString("car", "");
+                      if (!n.isEmpty()) nombre = n;
+                      if (!p.isEmpty()) placa = p;
+                      if (!car.isEmpty()) auto = autoTexto(car);
+                  } catch (Exception ignored) {}
+              }
+
+              private void leerPos(long now) {
+                  if (now - lastDrv < DRV_MS) return;
+                  lastDrv = now;
+                  try {
+                      Res r = http("GET", dbUrl + "/rides/" + enc(rideId) + "/driverPos.json?auth=" + enc(idToken), null, null);
+                      if (r == null || r.code != 200) return;
+                      JSONObject j = new JSONObject(r.body);
+                      if (j.has("min") && !j.isNull("min")) min = (int) Math.max(1, Math.round(j.getDouble("min")));
+                      if (j.has("km") && !j.isNull("km")) km = j.getDouble("km");
+                  } catch (Exception ignored) {}
+              }
+
+              private long leerTEspera(long now) {
+                  long t = 0;
+                  try {
+                      Res r = http("GET", dbUrl + "/rides/" + enc(rideId) + "/tEspera.json?auth=" + enc(idToken), null, null);
+                      if (r != null && r.code == 200) t = Long.parseLong(r.body.trim());
+                  } catch (Exception ignored) {}
+                  if (t <= 0) t = tEsperaJs;
+                  if (t <= 0 || t > now) t = now;
+                  return t;
+              }
+
+              // ---------- textos (mismos que la app) ----------
+              private static String up(String s, int n) {
+                  s = s == null ? "" : s.trim().toUpperCase(Locale.ROOT);
+                  return s.length() > n ? s.substring(0, n - 1).trim() + "\u2026" : s;
+              }
+
+              private static String unir(String... p) {
+                  StringBuilder b = new StringBuilder();
+                  for (String x : p) { if (x == null || x.isEmpty()) continue; if (b.length() > 0) b.append(" \u00b7 "); b.append(x); }
+                  return b.toString();
+              }
+
+              private static String autoTexto(String car) {
+                  String modelo = car == null ? "" : car.trim(), color = "";
+                  String low = modelo.toLowerCase(Locale.ROOT);
+                  for (String c : COLORES) {
+                      if (low.endsWith(" " + c)) { color = c; modelo = modelo.substring(0, modelo.length() - c.length()).trim(); break; }
+                  }
+                  if (!color.isEmpty()) color = Character.toUpperCase(color.charAt(0)) + color.substring(1);
+                  return (modelo + (color.isEmpty() ? "" : " " + color)).trim();
+              }
+
+              private String[] textos(String e) {
+                  String kmTxt = Double.isNaN(km) ? "" : String.format(Locale.US, "%.1f", km).replace('.', ',') + " KM";
+                  if ("busca".equals(e)) return new String[]{"BUSCANDO CONDUCTOR", "TE AVISAMOS APENAS TE ASIGNEN UNO"};
+                  if ("asig".equals(e)) return new String[]{"CONDUCTOR ASIGNADO", unir(up(nombre.isEmpty() ? "Conductor" : nombre, 16), up(auto, 24), up(placa, 10))};
+                  if ("camino".equals(e)) return new String[]{"TU CONDUCTOR VA POR TI", unir(min >= 0 ? "LLEGA EN " + min + " MIN" : "", kmTxt, up(placa, 10))};
+                  if ("espera".equals(e)) return new String[]{"TU CONDUCTOR LLEG\u00d3", unir("TE ESPERA", up(placa, 10))};
+                  return new String[]{"DISFRUTA EL VIAJE", unir(min >= 0 ? "LLEGAS EN " + min + " MIN" : "EN VIAJE", up(dest, 30))};
+              }
+
+              // ---------- notificaciones ----------
+              private void cambiar(String e, boolean ruidoso) {
+                  stage = e;
+                  save(this);
+                  post(e, ruidoso);
+              }
+
+              private void refrescar() {
+                  String[] t = textos(stage);
+                  if (!(t[0] + "|" + t[1]).equals(lastTxt)) post(stage, false);   // solo si cambio el texto, en silencio
+              }
+
+              private void post(String e, boolean ruidoso) {
+                  String[] t = textos(e);
+                  lastTxt = t[0] + "|" + t[1];
+                  long when = "espera".equals(e) ? tEspera : 0;
+                  NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+                  crearCanales(nm);
+                  try { nm.notify(ID_STATUS, armar(t[0], t[1], false, when)); } catch (Exception ignored) {}
+                  if (ruidoso) {
+                      // el aviso va como notificacion APARTE: una nueva siempre suena, vibra y salta arriba (heads-up)
+                      try { nm.notify(ID_ALERT, armar(t[0], t[1], true, when)); } catch (Exception ignored) {}
+                      vibrar();
+                  }
+              }
+
+              private void crearCanales(NotificationManager nm) {
+                  if (Build.VERSION.SDK_INT < 26) return;
+                  NotificationChannel a = new NotificationChannel(CH_ALERT, "Tu viaje", NotificationManager.IMPORTANCE_HIGH);
+                  a.setDescription("Conductor asignado, lleg\u00f3 y en viaje");
+                  a.enableVibration(true);
+                  a.setVibrationPattern(PATRON);
+                  a.enableLights(true);
+                  a.setLightColor(ROJO);
+                  a.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
+                  a.setSound(RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION),
+                          new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_NOTIFICATION).setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).build());
+                  nm.createNotificationChannel(a);
+                  NotificationChannel s = new NotificationChannel(CH_STATUS, "Tu viaje (estado)", NotificationManager.IMPORTANCE_LOW);
+                  s.setDescription("Minutos restantes y cron\u00f3metro de espera");
+                  s.setShowBadge(false);
+                  s.enableVibration(false);
+                  s.setSound(null, null);
+                  s.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
+                  nm.createNotificationChannel(s);
+              }
+
+              private int smallIcon() {
+                  int id = getResources().getIdentifier("ic_stat_incruz", "drawable", getPackageName());
+                  return id != 0 ? id : getApplicationInfo().icon;
+              }
+
+              private Notification armar(String title, String body, boolean alerta, long when) {
+                  Notification.Builder b = Build.VERSION.SDK_INT >= 26 ? new Notification.Builder(this, alerta ? CH_ALERT : CH_STATUS) : new Notification.Builder(this);
+                  b.setContentTitle(title).setContentText(body).setSmallIcon(smallIcon())
+                          .setStyle(new Notification.BigTextStyle().bigText(body));
+                  if (Build.VERSION.SDK_INT >= 21) {
+                      b.setColor(ROJO).setVisibility(Notification.VISIBILITY_PUBLIC).setCategory(Notification.CATEGORY_STATUS);
+                  }
+                  if (big == null) {
+                      try {
+                          int id = getResources().getIdentifier("ic_notif_large", "drawable", getPackageName());
+                          if (id != 0) big = BitmapFactory.decodeResource(getResources(), id);
+                      } catch (Exception ignored) {}
+                  }
+                  if (big != null) b.setLargeIcon(big);
+                  if (alerta) {
+                      b.setAutoCancel(true);
+                      if (Build.VERSION.SDK_INT >= 26) b.setTimeoutAfter(10000);
+                      if (Build.VERSION.SDK_INT < 26) b.setPriority(Notification.PRIORITY_HIGH).setDefaults(Notification.DEFAULT_SOUND | Notification.DEFAULT_LIGHTS).setVibrate(PATRON);
+                  } else {
+                      b.setOngoing(true).setOnlyAlertOnce(true);
+                      if (Build.VERSION.SDK_INT < 26) b.setPriority(Notification.PRIORITY_LOW);
+                  }
+                  if (when > 0) b.setShowWhen(true).setWhen(when).setUsesChronometer(true);   // cronometro del sistema: sube solo cada segundo
+                  else b.setShowWhen(false);
+                  Intent li = getPackageManager().getLaunchIntentForPackage(getPackageName());
+                  if (li != null) {
+                      li.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
+                      int fl = PendingIntent.FLAG_UPDATE_CURRENT | (Build.VERSION.SDK_INT >= 23 ? PendingIntent.FLAG_IMMUTABLE : 0);
+                      b.setContentIntent(PendingIntent.getActivity(this, 2, li, fl));
+                  }
+                  return b.build();
+              }
+
+              private void vibrar() {
+                  try {
+                      Vibrator v = (Vibrator) getSystemService(Context.VIBRATOR_SERVICE);
+                      if (v == null || !v.hasVibrator()) return;
+                      if (Build.VERSION.SDK_INT >= 26) {
+                          AudioAttributes aa = new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ALARM).setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).build();
+                          v.vibrate(VibrationEffect.createWaveform(PATRON, -1), aa);
+                      } else {
+                          v.vibrate(PATRON, -1);
+                      }
+                  } catch (Exception ignored) {}
+              }
+
+              private void startAsForeground() {
+                  NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+                  crearCanales(nm);
+                  String[] t = stage.isEmpty() ? new String[]{"TU VIAJE", "ACTUALIZANDO\u2026"} : textos(stage);
+                  long when = "espera".equals(stage) ? (tEspera > 0 ? tEspera : tEsperaJs) : 0;
+                  Notification n = armar(t[0], t[1], false, when);
+                  if (Build.VERSION.SDK_INT >= 34) startForeground(ID_STATUS, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
+                  else startForeground(ID_STATUS, n);
+              }
+
+              // ---------- Firebase por REST ----------
+              private static class Res { int code; String body; }
+
+              private static String enc(String s) {
+                  try { return URLEncoder.encode(s == null ? "" : s, "UTF-8"); } catch (Exception e) { return ""; }
+              }
+
+              private static String unq(String b) {
+                  if (b == null) return null;
+                  b = b.trim();
+                  if (b.isEmpty() || b.equals("null")) return null;
+                  if (b.length() >= 2 && b.charAt(0) == '"' && b.charAt(b.length() - 1) == '"') return b.substring(1, b.length() - 1);
+                  return b;
+              }
+
+              private boolean ensureToken() {
+                  long now = System.currentTimeMillis();
+                  if (idToken != null && tokenExp - now > 90000) return true;
+                  if (refreshToken == null || apiKey == null) return idToken != null && tokenExp > now;
+                  try {
+                      Res r = http("POST", "https://securetoken.googleapis.com/v1/token?key=" + enc(apiKey),
+                              "grant_type=refresh_token&refresh_token=" + enc(refreshToken), "application/x-www-form-urlencoded");
+                      if (r == null || r.code != 200) return idToken != null && tokenExp > now;
+                      JSONObject j = new JSONObject(r.body);
+                      idToken = j.getString("id_token");
+                      String rt = j.optString("refresh_token", "");
+                      if (!rt.isEmpty()) refreshToken = rt;
+                      long exp = jwtExp(idToken);
+                      tokenExp = exp > 0 ? exp : now + j.optLong("expires_in", 3600) * 1000L;
+                      save(this);
+                      return true;
+                  } catch (Exception e) { return false; }
+              }
+
+              private Res http(String method, String url, String body, String ctype) {
+                  HttpURLConnection c = null;
+                  try {
+                      c = (HttpURLConnection) new URL(url).openConnection();
+                      c.setConnectTimeout(6000);
+                      c.setReadTimeout(6000);
+                      c.setRequestMethod(method);
+                      if (body != null) {
+                          c.setDoOutput(true);
+                          c.setRequestProperty("Content-Type", ctype);
+                          byte[] b = body.getBytes("UTF-8");
+                          c.setFixedLengthStreamingMode(b.length);
+                          OutputStream o = c.getOutputStream();
+                          o.write(b);
+                          o.close();
+                      }
+                      Res r = new Res();
+                      r.code = c.getResponseCode();
+                      InputStream in = r.code >= 400 ? c.getErrorStream() : c.getInputStream();
+                      r.body = readAll(in);
+                      return r;
+                  } catch (Exception e) {
+                      return null;
+                  } finally {
+                      if (c != null) c.disconnect();
+                  }
+              }
+
+              private static String readAll(InputStream in) {
+                  if (in == null) return "";
+                  try {
+                      ByteArrayOutputStream out = new ByteArrayOutputStream();
+                      byte[] buf = new byte[1024];
+                      int n;
+                      while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                      in.close();
+                      return out.toString("UTF-8");
+                  } catch (Exception e) { return ""; }
+              }
+
+              @Override
+              public void onDestroy() {
+                  running = false;
+                  if (h != null) h.removeCallbacksAndMessages(null);
+                  if (ht != null) ht.quitSafely();
+                  super.onDestroy();
+              }
+          }
+          EOF_JAVA
+
           cat > "$PKG_DIR/MainActivity.java" <<'EOF_JAVA'
           package __APPID__;
 
@@ -736,6 +1238,7 @@ jobs:
               public void onCreate(Bundle savedInstanceState) {
                   registerPlugin(BubblePlugin.class);
                   registerPlugin(TripPlugin.class);
+                  registerPlugin(PaxPlugin.class);
                   // al reabrir desde "recientes" Android repite la ultima ubicacion recibida: se descarta
                   Intent in = getIntent();
                   if (in != null && (in.getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) in.setData(null);
@@ -752,6 +1255,7 @@ jobs:
             const Bubble = () => cap && cap.Plugins && cap.Plugins.Bubble;
             const Trip = () => cap && cap.Plugins && cap.Plugins.Trip;
             const App = () => cap && cap.Plugins && cap.Plugins.App;
+            const Pax = () => cap && cap.Plugins && cap.Plugins.Pax;
             if (!Bubble() || !App()) return;                  // en navegador no hace nada
 
             let enSegundoPlano = false, ocupado = false, pidiendo = false;
@@ -807,9 +1311,35 @@ jobs:
               } catch (e) {} finally { tripBusy = false; }
             }
 
-            App().addListener('appStateChange', s => { enSegundoPlano = !s.isActive; sync(); tripSync(); });
+            // ---- AVISOS DEL PASAJERO (los publica el servicio nativo, no el WebView) ----
+            // Mientras hay viaje (buscando/aceptado/esperando/viaje) la app le pasa credenciales y datos cada 2 s.
+            // El servicio consulta Firebase por su cuenta: los avisos y la vibracion llegan aunque Android congele la app.
+            let paxOn = false, paxBusy = false;
+            const paxActivo = () => {
+              try { return role === 'p' && !!ride && !!ride.id && ['buscando', 'aceptado', 'esperando', 'viaje'].indexOf(ride.status) >= 0; } catch (e) { return false; }
+            };
+            async function paxSync() {
+              if (!Pax() || paxBusy) return; paxBusy = true;
+              try {
+                if (paxActivo()) {
+                  const u = firebase.auth().currentUser;
+                  if (u) {
+                    const tok = await u.getIdToken();
+                    const cfg = window.__FBCFG || firebaseConfig;
+                    const d = (ride.status !== 'buscando' && ride.driver) || {};
+                    let auto = ''; try { const a = ndAuto(d.car); auto = (a.modelo + (a.color ? ' ' + a.color : '')).trim(); } catch (e) { auto = d.car || ''; }
+                    await Pax().update({ rideId: ride.id, uid: u.uid, idToken: tok, refreshToken: u.refreshToken, apiKey: cfg.apiKey, dbUrl: cfg.databaseURL,
+                      nombre: d.nombre || '', auto: auto, placa: d.placa || '', dest: (ride.dest && ride.dest.nombre) || '', tEspera: String(ride.tEspera || 0) });
+                    paxOn = true;
+                  }
+                } else if (paxOn) { await Pax().stop(); paxOn = false; }
+              } catch (e) {} finally { paxBusy = false; }
+            }
+
+            App().addListener('appStateChange', s => { enSegundoPlano = !s.isActive; sync(); tripSync(); paxSync(); });
             setInterval(() => { sync(); pedirPermiso(); }, 1000);
             setInterval(tripSync, 2000);
+            setInterval(paxSync, 2000);
           })();
           EOF_JS
 
@@ -1086,8 +1616,20 @@ jobs:
           python3 - <<'EOF_PY'
           from PIL import Image, ImageDraw
           R = 'android/app/src/main/res/'
-          full = Image.open('/tmp/ic/full.png').convert('RGBA')   # cuadro lime con el logo
+          full = Image.open('/tmp/ic/full.png').convert('RGBA')   # cuadro con el logo (se recolorea a rojo abajo)
           fg = Image.open('/tmp/ic/fg.png').convert('RGBA')       # solo el logo (capa adaptativa)
+          # el logo viene en lime (#B4FF2A) sobre negro: se pasa al rojo de la app (#E11D2E) conservando los bordes suaves
+          def rojo(im):
+              px = im.load()
+              D = (11, 11, 15); R = (225, 29, 46)
+              for y_ in range(im.size[1]):
+                  for x_ in range(im.size[0]):
+                      r, g, b, a = px[x_, y_]
+                      if a == 0: continue
+                      t = max(0.0, min(1.0, (g - D[1]) / 244.0))
+                      px[x_, y_] = (round(D[0] + t * (R[0] - D[0])), round(D[1] + t * (R[1] - D[1])), round(D[2] + t * (R[2] - D[2])), a)
+              return im
+          full = rojo(full)
           for d, leg, ada in [('mdpi', 48, 108), ('hdpi', 72, 162), ('xhdpi', 96, 216), ('xxhdpi', 144, 324), ('xxxhdpi', 192, 432)]:
               out = R + 'mipmap-' + d + '/'
               sq = full.resize((leg, leg), Image.LANCZOS)
@@ -1098,7 +1640,7 @@ jobs:
               rd.paste(full.resize((leg, leg), Image.LANCZOS), (0, 0), m.resize((leg, leg), Image.LANCZOS))
               rd.save(out + 'ic_launcher_round.png')
               fg.resize((ada, ada), Image.LANCZOS).save(out + 'ic_launcher_foreground.png')
-          open(R + 'values/ic_launcher_background.xml', 'w').write('<?xml version="1.0" encoding="utf-8"?>\n<resources>\n    <color name="ic_launcher_background">#B4FF2A</color>\n</resources>\n')
+          open(R + 'values/ic_launcher_background.xml', 'w').write('<?xml version="1.0" encoding="utf-8"?>\n<resources>\n    <color name="ic_launcher_background">#E11D2E</color>\n</resources>\n')
           full.resize((144, 144), Image.LANCZOS).save(R + 'drawable-nodpi/ic_pill.png')
           full.resize((256, 256), Image.LANCZOS).save(R + 'drawable-nodpi/ic_notif_large.png')
           print('iconos listos')
@@ -1122,6 +1664,9 @@ jobs:
                   <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="Boton flotante para volver rapido a la app" />
               </service>
               <service android:name=".TripService" android:exported="false" android:foregroundServiceType="location" android:stopWithTask="false" />
+              <service android:name=".PaxService" android:exported="false" android:foregroundServiceType="specialUse" android:stopWithTask="false">
+                  <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="Avisos del viaje del pasajero (conductor asignado, llego, en viaje)" />
+              </service>
           '''
           m = m.replace('</application>', svc + '    </application>', 1)
           # "Abrir con inCruz": ubicaciones que llegan desde WhatsApp u otras apps
@@ -1141,6 +1686,16 @@ jobs:
           if 'burbuja.js' not in h:
               h = h.replace('</body>', '<script src="burbuja.js"></script></body>', 1)
           open('www/index.html', 'w', encoding='utf-8').write(h)
+          EOF_PY
+          # colores del tema de Android = los de la app (theme-color #e11d2e)
+          python3 - <<'EOF_PY'
+          import os, re
+          p = 'android/app/src/main/res/values/colors.xml'
+          if os.path.exists(p):
+              c = open(p, encoding='utf-8').read()
+              for n, v in (('colorPrimary', '#E11D2E'), ('colorPrimaryDark', '#E11D2E'), ('colorAccent', '#E11D2E')):
+                  c = re.sub(r'(<color name="%s">)[^<]*(</color>)' % n, r'\g<1>%s\g<2>' % v, c)
+              open(p, 'w', encoding='utf-8').write(c)
           EOF_PY
           npx cap sync android
 
