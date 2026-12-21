@@ -1655,9 +1655,11 @@ jobs:
             'INTERNET', 'VIBRATE', 'WAKE_LOCK',
             'ACCESS_FINE_LOCATION', 'ACCESS_COARSE_LOCATION', 'ACCESS_BACKGROUND_LOCATION',
             'FOREGROUND_SERVICE', 'FOREGROUND_SERVICE_LOCATION', 'FOREGROUND_SERVICE_SPECIAL_USE',
-            'POST_NOTIFICATIONS', 'SYSTEM_ALERT_WINDOW',
+            'POST_NOTIFICATIONS', 'SYSTEM_ALERT_WINDOW', 'CAMERA',
           ]
           add = ''.join('    <uses-permission android:name="android.permission.%s" />\n' % x for x in perms if ('android.permission.%s"' % x) not in m)
+          # camara opcional: no excluye de la instalacion a equipos sin ella
+          add += '    <uses-feature android:name="android.hardware.camera" android:required="false" />\n'
           m = m.replace('<application', add + '    <application', 1)
           svc = '''
               <service android:name=".BubbleService" android:exported="false" android:foregroundServiceType="specialUse">
